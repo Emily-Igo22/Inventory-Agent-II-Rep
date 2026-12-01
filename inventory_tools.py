@@ -1088,6 +1088,63 @@ def calculate_newsvendor(
 # Multicriteria Inventory Classification Tool (A, B, C, D)
 # =============================================================================
 
+def _score_metric_abcd(series: Any, scoring_method: str = "pareto") -> Tuple[Any, Any]:
+    """Classify a numeric series into A, B, C, D tiers and map to scores 4, 3, 2, 1.
+
+    - 'pareto': Cumulative % Pareto rule (A: top 80% -> 4, B: 80-95% -> 3,
+      C: 95-99% -> 2, D: >99% or <= 0 -> 1).
+    - 'quartile': Quantile ranking (Top 25% -> A/4, 25-50% -> B/3,
+      50-75% -> C/2, Bottom 25% or <= 0 -> D/1).
+    """
+    import pandas as pd
+
+    total = float(series.sum())
+    classes = pd.Series("D", index=series.index)
+    scores = pd.Series(1, index=series.index, dtype=int)
+
+    if total <= 0:
+        return classes, scores
+
+    if str(scoring_method).lower() == "quartile":
+        pct_desc = series.rank(pct=True, ascending=False, method="min")
+        classes[series > 0] = "D"
+        classes[(series > 0) & (pct_desc <= 0.75)] = "C"
+        classes[(series > 0) & (pct_desc <= 0.50)] = "B"
+        classes[(series > 0) & (pct_desc <= 0.25)] = "A"
+    else:
+        df_tmp = pd.DataFrame({"val": series}).sort_values(by="val", ascending=False)
+        cum_pct = (df_tmp["val"].cumsum() / total) * 100.0
+        prev_cum_pct = cum_pct.shift(1, fill_value=0.0)
+
+        sorted_classes = pd.Series("D", index=df_tmp.index)
+        positive_mask = df_tmp["val"] > 0
+        sorted_classes[positive_mask & (prev_cum_pct < 99.0)] = "C"
+        sorted_classes[positive_mask & (prev_cum_pct < 95.0)] = "B"
+        sorted_classes[positive_mask & (prev_cum_pct < 80.0)] = "A"
+        classes = sorted_classes.reindex(series.index)
+
+    score_map = {"A": 4, "B": 3, "C": 2, "D": 1}
+    scores = classes.map(score_map).astype(int)
+    return classes, scores
+
+
+def _assign_final_class_from_weighted_score(score: float) -> str:
+    """Map Combined Weighted Score to Final Inventory Class:
+    A: 4.00 - 3.25
+    B: 3.24 - 2.50
+    C: 2.49 - 1.75
+    D: < 1.75
+    """
+    if score >= 3.25:
+        return "A"
+    elif score >= 2.50:
+        return "B"
+    elif score >= 1.75:
+        return "C"
+    else:
+        return "D"
+
+
 def calculate_multicriteria_classification(
     df: Any,
     sales_col: Optional[str] = None,
@@ -1095,29 +1152,21 @@ def calculate_multicriteria_classification(
     item_num_col: Optional[str] = None,
     item_name_col: Optional[str] = None,
     uom_col: Optional[str] = None,
-    method: str = "composite",
+    scoring_method: str = "pareto",
+    sales_weight: float = 0.65,
+    hits_weight: float = 0.35,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Perform deterministic multicriteria inventory classification using Sales ($) and Hits.
 
-    Classifies items into A, B, C, and D classes based on both financial impact (Sales $)
-    and warehouse transaction velocity (Hits / pick lines).
+    Each item is scored on Sales and Hits (A=4, B=3, C=2, D=1), then combined via:
+        Combined Weighted Score = 0.65 * (Sales Score) + 0.35 * (Hits Score)
 
-    Supported Methods:
-    - 'composite' (Weighted Multi-Criteria Percentile Score - Default):
-        * Composite Score = 0.65 * Percentile_Rank(Sales) + 0.35 * Percentile_Rank(Hits)
-        * Class A: Top 20%
-        * Class B: Next 30% (20%-50%)
-        * Class C: Next 30% (50%-80%)
-        * Class D: Bottom 20% (80%-100%)
-    - 'matrix' (Cross-Criteria Matrix):
-        * Sales Class (Pareto 80/15/5): A (top 80%), B (next 15%), C (remaining 5%)
-        * Hits Class (Pareto 80/15/5): A (top 80%), B (next 15%), C (remaining 5%)
-        * Mapping to A, B, C, D:
-            AA, AB, BA -> Class A (High Sales & High Hits - vital fast-movers)
-            AC, BB, CA -> Class B (High Value / Moderate Velocity)
-            BC, CB     -> Class C (Low Value / Moderate-High Velocity - routine commodities)
-            CC         -> Class D (Low Sales & Low Hits - slow-moving tail / dead stock candidates)
+    Final Inventory Class assignment thresholds:
+        - Class A: 4.00 - 3.25 (>= 3.25)
+        - Class B: 3.24 - 2.50 (2.50 <= score < 3.25)
+        - Class C: 2.49 - 1.75 (1.75 <= score < 2.50)
+        - Class D: < 1.75
 
     Returns 8 verification sections:
     1. inputs_extracted
@@ -1129,7 +1178,7 @@ def calculate_multicriteria_classification(
     7. verification_checks
     8. assumptions
     Plus 'classified_df' containing the resulting dataframe with classification columns,
-    'top_5_by_class', and class total sales.
+    'top_5_by_class', and class total sales / item counts.
     """
     import pandas as pd
 
@@ -1139,34 +1188,27 @@ def calculate_multicriteria_classification(
     if len(df) == 0:
         raise ValueError("Input DataFrame is empty; cannot perform classification.")
 
-    df_classified = df.copy()
+    if abs((sales_weight + hits_weight) - 1.0) > 1e-6:
+        raise ValueError("Weights for Sales and Hits must sum to 1.0 (e.g. 0.65 and 0.35).")
 
-    # Detect column names if not explicitly provided
-    if not sales_col:
-        for c in ["Sales ($)", "Sales", "Total Sales", "Sales_USD", "Revenue"]:
-            if c in df_classified.columns:
-                sales_col = c
-                break
-    if not hits_col:
-        for c in ["Hits", "Hit", "Transactions", "Picks", "Order Lines"]:
-            if c in df_classified.columns:
-                hits_col = c
-                break
-    if not item_num_col:
-        for c in ["Item Number", "Item No", "SKU", "Product ID", "Item"]:
-            if c in df_classified.columns:
-                item_num_col = c
-                break
-    if not item_name_col:
-        for c in ["Item Name", "Description", "Product Name", "Product"]:
-            if c in df_classified.columns:
-                item_name_col = c
-                break
-    if not uom_col:
-        for c in ["UoM", "UOM", "Unit of Measure"]:
-            if c in df_classified.columns:
-                uom_col = c
-                break
+    df_classified = df.copy()
+    col_lookup = {str(c).strip().lower(): c for c in df_classified.columns}
+
+    def _find_col(explicit: Optional[str], candidates: List[str]) -> Optional[str]:
+        if explicit and explicit in df_classified.columns:
+            return explicit
+        for cand in candidates:
+            if cand in df_classified.columns:
+                return cand
+            if cand.lower() in col_lookup:
+                return col_lookup[cand.lower()]
+        return None
+
+    sales_col = _find_col(sales_col, ["Sales ($)", "Sales", "Total Sales", "Sales_USD", "Revenue"])
+    hits_col = _find_col(hits_col, ["Hits", "Hit", "Transactions", "Picks", "Order Lines"])
+    item_num_col = _find_col(item_num_col, ["Item Number", "Item No", "SKU", "Product ID", "Item"])
+    item_name_col = _find_col(item_name_col, ["Item Name", "Description", "Product Name", "Product"])
+    uom_col = _find_col(uom_col, ["UoM", "UOM", "Unit of Measure"])
 
     if not sales_col or sales_col not in df_classified.columns:
         raise ValueError(f"Sales column not found. Available columns: {list(df_classified.columns)}")
@@ -1197,106 +1239,88 @@ def calculate_multicriteria_classification(
     total_hits = float(df_classified[hits_col].sum())
     total_items = len(df_classified)
 
-    # 1. Sales ABC Classification (Pareto: Top 80% = A, Next 15% = B, Last 5% = C)
-    if total_sales > 0:
-        df_sorted_sales = df_classified.sort_values(by=sales_col, ascending=False).copy()
-        cum_sales = df_sorted_sales[sales_col].cumsum()
-        cum_sales_pct = (cum_sales / total_sales) * 100.0
-        prev_cum_sales_pct = cum_sales_pct.shift(1, fill_value=0.0)
+    # Support legacy 'method' kwarg alias gracefully
+    if "method" in kwargs and str(kwargs["method"]).lower() in ("pareto", "quartile"):
+        scoring_method = str(kwargs["method"]).lower()
 
-        sales_classes = pd.Series("C", index=df_sorted_sales.index)
-        sales_classes[prev_cum_sales_pct < 80.0] = "A"
-        sales_classes[(prev_cum_sales_pct >= 80.0) & (prev_cum_sales_pct < 95.0)] = "B"
-        df_classified["Sales Class"] = sales_classes
-    else:
-        df_classified["Sales Class"] = "C"
+    # 1. Assign individual ABCD Classes and numeric Scores (A=4, B=3, C=2, D=1)
+    sales_classes, sales_scores = _score_metric_abcd(df_classified[sales_col], scoring_method=scoring_method)
+    hits_classes, hits_scores = _score_metric_abcd(df_classified[hits_col], scoring_method=scoring_method)
 
-    # 2. Hits ABC Classification (Pareto: Top 80% = A, Next 15% = B, Last 5% = C)
-    if total_hits > 0:
-        df_sorted_hits = df_classified.sort_values(by=hits_col, ascending=False).copy()
-        cum_hits = df_sorted_hits[hits_col].cumsum()
-        cum_hits_pct = (cum_hits / total_hits) * 100.0
-        prev_cum_hits_pct = cum_hits_pct.shift(1, fill_value=0.0)
+    df_classified["Sales Class"] = sales_classes
+    df_classified["Sales Score"] = sales_scores
+    df_classified["Hits Class"] = hits_classes
+    df_classified["Hits Score"] = hits_scores
 
-        hits_classes = pd.Series("C", index=df_sorted_hits.index)
-        hits_classes[prev_cum_hits_pct < 80.0] = "A"
-        hits_classes[(prev_cum_hits_pct >= 80.0) & (prev_cum_hits_pct < 95.0)] = "B"
-        df_classified["Hits Class"] = hits_classes
-    else:
-        df_classified["Hits Class"] = "C"
+    # 2. Combined Weighted Score = 0.65 * Sales Score + 0.35 * Hits Score
+    df_classified["Combined Weighted Score"] = (
+        sales_weight * df_classified["Sales Score"] + hits_weight * df_classified["Hits Score"]
+    ).round(2)
 
-    # 3. Percentile Ranks & Composite Score
-    # Formula: Composite Score = 0.65 * Percentile_Rank(Sales) + 0.35 * Percentile_Rank(Hits)
-    sales_rank = df_classified[sales_col].rank(pct=True, ascending=True)
-    hits_rank = df_classified[hits_col].rank(pct=True, ascending=True)
-    df_classified["Percentile_Rank_Sales"] = sales_rank.round(4)
-    df_classified["Percentile_Rank_Hits"] = hits_rank.round(4)
-    df_classified["Composite Score"] = (0.65 * sales_rank + 0.35 * hits_rank).round(4)
-
-    # 4. Matrix Class Mapping
-    def map_matrix_row(row: pd.Series) -> str:
-        combo = f"{row['Sales Class']}{row['Hits Class']}"
-        if combo in ("AA", "AB", "BA"):
-            return "A"
-        elif combo in ("AC", "BB", "CA"):
-            return "B"
-        elif combo in ("BC", "CB"):
-            return "C"
-        else:  # CC
-            return "D"
-
-    df_classified["Matrix Class"] = df_classified.apply(map_matrix_row, axis=1)
-
-    # 5. Composite Class Mapping (Percentile: Top 20% A, 20-50% B, 50-80% C, Bottom 20% D)
-    composite_pct_desc = df_classified["Composite Score"].rank(pct=True, ascending=False)
-    def map_composite_row(r: float) -> str:
-        if r <= 0.20:
-            return "A"
-        elif r <= 0.50:
-            return "B"
-        elif r <= 0.80:
-            return "C"
-        else:
-            return "D"
-
-    df_classified["Composite Class"] = composite_pct_desc.apply(map_composite_row)
-
-    # Primary Classification Column
-    if str(method).lower() == "composite":
-        df_classified["Classification"] = df_classified["Composite Class"]
-    else:
-        df_classified["Classification"] = df_classified["Matrix Class"]
+    # 3. Assign Final Inventory Class using threshold table (4.00-3.25 A, 3.24-2.50 B, 2.49-1.75 C, <1.75 D)
+    df_classified["Final Inventory Class"] = df_classified["Combined Weighted Score"].apply(
+        _assign_final_class_from_weighted_score
+    )
+    # Keep Classification alias for convenience
+    df_classified["Classification"] = df_classified["Final Inventory Class"]
 
     # Calculate Distribution Statistics across A, B, C, D
     class_stats: Dict[str, Dict[str, Any]] = {}
+    score_ranges = {
+        "A": "4.00 - 3.25",
+        "B": "3.24 - 2.50",
+        "C": "2.49 - 1.75",
+        "D": "< 1.75",
+    }
     strategies = {
-        "A": "Vital Fast-Movers: High revenue & pick activity. Tight continuous control, frequent cycle counts, prime warehouse dock slotting.",
-        "B": "Moderate-High Priority: High value / moderate velocity. Regular periodic review, controlled safety stock buffers.",
-        "C": "Routine Commodities: Moderate-low value with regular picks. Automated min-max/two-bin replenishment, bulk ordering.",
-        "D": "Slow-Moving Tail / Dead Stock: Low sales and low pick frequency. Strict reorder limits, SKU rationalization, phase-out review.",
+        "A": "Vital Fast-Movers (Score 4.00-3.25): High revenue & pick activity. Tight continuous control, frequent cycle counts, prime warehouse dock slotting.",
+        "B": "Moderate-High Priority (Score 3.24-2.50): High value / moderate velocity. Regular periodic review, controlled safety stock buffers.",
+        "C": "Routine Commodities (Score 2.49-1.75): Lower weighted impact. Automated min-max/two-bin replenishment, bulk ordering.",
+        "D": "Slow-Moving Tail / Dead Stock (Score < 1.75): Low sales and low pick frequency. Strict reorder limits, SKU rationalization, phase-out review.",
     }
 
     for c in ["A", "B", "C", "D"]:
-        subset = df_classified[df_classified["Classification"] == c]
+        subset = df_classified[df_classified["Final Inventory Class"] == c]
         cnt = len(subset)
         c_sales = float(subset[sales_col].sum())
         c_hits = float(subset[hits_col].sum())
+        avg_score = float(subset["Combined Weighted Score"].mean()) if cnt > 0 else 0.0
         class_stats[c] = {
             "class": c,
+            "score_range": score_ranges[c],
             "count": cnt,
             "percent_items": round((cnt / total_items) * 100.0, 2) if total_items > 0 else 0.0,
             "total_sales": round(c_sales, 2),
             "percent_sales": round((c_sales / total_sales) * 100.0, 2) if total_sales > 0 else 0.0,
             "total_hits": int(c_hits),
             "percent_hits": round((c_hits / total_hits) * 100.0, 2) if total_hits > 0 else 0.0,
+            "avg_weighted_score": round(avg_score, 2),
             "strategy": strategies[c],
         }
 
     # Extract Top 5 Items by Sales for each Class (A, B, C, D)
     top_5_by_class: Dict[str, List[Dict[str, Any]]] = {}
-    cols_order = [c for c in [item_num_col, item_name_col, uom_col, sales_col, hits_col, "Classification", "Composite Score"] if c and c in df_classified.columns]
+    cols_order = [
+        c
+        for c in [
+            item_num_col,
+            item_name_col,
+            uom_col,
+            sales_col,
+            hits_col,
+            "Sales Score",
+            "Hits Score",
+            "Combined Weighted Score",
+            "Final Inventory Class",
+        ]
+        if c and c in df_classified.columns
+    ]
     for c in ["A", "B", "C", "D"]:
-        subset = df_classified[df_classified["Classification"] == c].sort_values(by=sales_col, ascending=False).head(5)
+        subset = (
+            df_classified[df_classified["Final Inventory Class"] == c]
+            .sort_values(by=[sales_col, "Combined Weighted Score"], ascending=[False, False])
+            .head(5)
+        )
         top_5_by_class[c] = subset[cols_order].to_dict(orient="records")
 
     # Structured 8 Verification Sections
@@ -1306,43 +1330,45 @@ def calculate_multicriteria_classification(
         "total_hits": int(total_hits),
         "sales_column": sales_col,
         "hits_column": hits_col,
-        "classification_method": method,
+        "item_number_column": item_num_col,
+        "item_name_column": item_name_col,
+        "uom_column": uom_col,
+        "sales_weight": sales_weight,
+        "hits_weight": hits_weight,
+        "scoring_method": scoring_method,
     }
 
     variable_definitions = {
-        "Sales ($)": "Total dollar revenue generated by the SKU (financial value dimension).",
-        "Hits": "Total pick transactions / order line frequency (warehouse velocity dimension).",
-        "Sales Class": "Pareto ABC category based on cumulative annual sales (A: 80%, B: 15%, C: 5%).",
-        "Hits Class": "Pareto ABC category based on cumulative transaction hits (A: 80%, B: 15%, C: 5%).",
-        "Composite Score": "Multi-criteria score combining Sales percentile and Hits percentile (0 to 100).",
-        "Class A": "Critical fast movers with top revenue impact and high order picking velocity.",
-        "Class B": "High-value slow movers or solid performers with moderate pick activity.",
-        "Class C": "Fast-moving routine parts with low revenue contribution.",
-        "Class D": "Slow-moving tail items with low revenue and minimal order hits.",
+        "Sales ($)": "Total dollar sales generated by the SKU (weighted at 65%).",
+        "Hits": "Total transaction/pick frequency for the SKU (weighted at 35%).",
+        "Sales Score": "Individual Sales tier score on a 1-4 scale (A=4, B=3, C=2, D=1).",
+        "Hits Score": "Individual Hits tier score on a 1-4 scale (A=4, B=3, C=2, D=1).",
+        "Combined Weighted Score": "0.65 * (Sales Score) + 0.35 * (Hits Score), ranging from 1.00 to 4.00.",
+        "Final Inventory Class": "Final category assigned by Combined Weighted Score: A (4.00-3.25), B (3.24-2.50), C (2.49-1.75), D (< 1.75).",
     }
 
     formulas = [
-        "1. Cumulative Sales % = sum(Sales_i) / Total_Sales * 100",
-        "2. Cumulative Hits % = sum(Hits_i) / Total_Hits * 100",
-        "3. Composite Score = 0.65 * Percentile_Rank(Sales) + 0.35 * Percentile_Rank(Hits)",
-        "4. Composite Classification Tiers: Class A (Top 20%), Class B (Next 30%), Class C (Next 30%), Class D (Bottom 20%)",
-        "5. Matrix Mapping (Alternative): AA/AB/BA -> Class A, AC/BB/CA -> Class B, BC/CB -> Class C, CC -> Class D",
+        "1. Individual Tier Score Mapping: A = 4, B = 3, C = 2, D = 1",
+        f"2. Combined Weighted Score = {sales_weight:.2f} * (Sales Score) + {hits_weight:.2f} * (Hits Score)",
+        "3. Final Inventory Class Assignment: A = [3.25, 4.00], B = [2.50, 3.24], C = [1.75, 2.49], D < 1.75",
     ]
 
     formula_with_substituted_values = [
         f"Total Catalog Items = {total_items:,}",
         f"Total Annual Sales = ${total_sales:,.2f}",
         f"Total Transaction Hits = {int(total_hits):,}",
-        f"Selected Classification Rule = '{method}'",
+        f"Weights Applied: Sales = {sales_weight:.0%}, Hits = {hits_weight:.0%}",
+        f"Individual Scoring Rule = '{scoring_method}'",
     ]
 
     intermediate_calculations = {
         f"Class {c}": {
+            "Score Range": stats_c["score_range"],
             "Item Count": stats_c["count"],
             "Item %": f"{stats_c['percent_items']}%",
-            "Sales ($)": f"${stats_c['total_sales']:,.2f}",
+            "Total Sales ($)": f"${stats_c['total_sales']:,.2f}",
             "Sales %": f"{stats_c['percent_sales']}%",
-            "Hits": f"{stats_c['total_hits']:,}",
+            "Total Hits": f"{stats_c['total_hits']:,}",
             "Hits %": f"{stats_c['percent_hits']}%",
         }
         for c, stats_c in class_stats.items()
@@ -1350,11 +1376,11 @@ def calculate_multicriteria_classification(
 
     final_answer = {
         "summary": (
-            f"Classified {total_items} items into: "
-            f"Class A: {class_stats['A']['count']} ({class_stats['A']['percent_items']}%), "
-            f"Class B: {class_stats['B']['count']} ({class_stats['B']['percent_items']}%), "
-            f"Class C: {class_stats['C']['count']} ({class_stats['C']['percent_items']}%), "
-            f"Class D: {class_stats['D']['count']} ({class_stats['D']['percent_items']}%)."
+            f"Classified {total_items} items using Combined Weighted Score = 0.65(Sales Score) + 0.35(Hits Score): "
+            f"Class A: {class_stats['A']['count']} items (${class_stats['A']['total_sales']:,.2f}), "
+            f"Class B: {class_stats['B']['count']} items (${class_stats['B']['total_sales']:,.2f}), "
+            f"Class C: {class_stats['C']['count']} items (${class_stats['C']['total_sales']:,.2f}), "
+            f"Class D: {class_stats['D']['count']} items (${class_stats['D']['total_sales']:,.2f})."
         ),
         "class_breakdown": class_stats,
     }
@@ -1376,17 +1402,22 @@ def calculate_multicriteria_classification(
             "status": "PASSED" if sum(s["total_hits"] for s in class_stats.values()) == int(total_hits) else "FAILED",
         },
         {
-            "check": "All items have a deterministic classification in {A, B, C, D}",
-            "condition": set(df_classified["Classification"].unique()).issubset({"A", "B", "C", "D"}),
+            "check": "Combined Weighted Score lies strictly within [1.00, 4.00]",
+            "condition": bool((df_classified["Combined Weighted Score"] >= 1.0).all() and (df_classified["Combined Weighted Score"] <= 4.0).all()),
+            "status": "PASSED" if bool((df_classified["Combined Weighted Score"] >= 1.0).all() and (df_classified["Combined Weighted Score"] <= 4.0).all()) else "FAILED",
+        },
+        {
+            "check": "All items have a deterministic Final Inventory Class in {A, B, C, D}",
+            "condition": set(df_classified["Final Inventory Class"].unique()).issubset({"A", "B", "C", "D"}),
             "status": "PASSED",
         },
     ]
 
     assumptions = [
-        "Multicriteria evaluation considers both financial volume (Sales $) and picking activity (Hits).",
-        "Individual Sales ABC and Hits ABC use standard Pareto boundaries (80% for Class A, 15% for Class B, 5% for Class C).",
-        "Cross-criteria matrix mapping integrates sales volume with warehouse line activity to prevent single-metric distortions.",
-        "Missing or non-numeric sales/hits entries are treated as 0 without inventing artificial values.",
+        "Multicriteria evaluation combines Sales ($) weighted at 65% and Hits weighted at 35%.",
+        "Individual Sales Score and Hits Score map items into A=4, B=3, C=2, D=1 tiers.",
+        "Final Inventory Class thresholds: A (4.00-3.25), B (3.24-2.50), C (2.49-1.75), D (< 1.75).",
+        "Missing or non-numeric sales/hits entries are coerced to 0 without inventing artificial values.",
     ]
 
     return {

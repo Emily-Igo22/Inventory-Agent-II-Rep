@@ -269,52 +269,51 @@ def run_streamlit():
             if is_classification_csv:
                 st.header("🏷️ Multicriteria Inventory Classification (A, B, C, D)")
                 st.markdown(
-                    "Classifies catalog items using two critical operational dimensions: "
-                    "**Sales ($)** (financial impact / revenue) and **Hits** (warehouse picking velocity / order frequency).\n\n"
-                    "**Formula**: `Composite Score = 0.65 * Percentile_Rank(Sales) + 0.35 * Percentile_Rank(Hits)`"
+                    "Classifies inventory items using **Sales ($)** (65% weight) and **Hits** (35% weight).\n\n"
+                    "- **Formula**: `Combined Weighted Score = 0.65 × (Sales Score) + 0.35 × (Hits Score)` *(where A=4, B=3, C=2, D=1)*\n"
+                    "- **Final Inventory Class Thresholds**: "
+                    "**A**: `4.00–3.25` | **B**: `3.24–2.50` | **C**: `2.49–1.75` | **D**: `< 1.75`"
                 )
 
-                # Classification Method Selector
-                c_method_col1, c_method_col2 = st.columns([2, 1])
-                with c_method_col1:
-                    method_selection = st.radio(
-                        "Classification Methodology:",
-                        options=[
-                            "Composite Score (0.65 × Percentile_Rank(Sales) + 0.35 × Percentile_Rank(Hits))",
-                            "Cross-Criteria Matrix (Sales ABC × Hits ABC)",
-                        ],
-                        horizontal=True,
-                    )
-                chosen_method = "composite" if "Composite" in method_selection else "matrix"
+                # Scoring Methodology Selector
+                scoring_selection = st.radio(
+                    "Individual Criterion Scoring Basis (A=4, B=3, C=2, D=1):",
+                    options=[
+                        "Pareto Cumulative % (Top 80% = 4, Next 15% = 3, Next 4% = 2, Tail 1% = 1)",
+                        "Quartile Ranking (Top 25% = 4, 25–50% = 3, 50–75% = 2, Bottom 25% = 1)",
+                    ],
+                    horizontal=True,
+                )
+                chosen_scoring = "quartile" if "Quartile" in scoring_selection else "pareto"
 
-                # Perform multicriteria classification
-                class_res = calculate_multicriteria_classification(df, method=chosen_method)
+                # Perform multicriteria classification using the existing uploaded dataframe
+                class_res = calculate_multicriteria_classification(df, scoring_method=chosen_scoring)
                 classified_df = class_res["classified_df"]
                 breakdown = class_res["class_breakdown"]
                 results_summary = class_res["results"]
 
-                # Executive Metric Cards for A, B, C, D
-                st.subheader("Classification Summary by Class Tier")
+                # Number of Items in Each Final Category (A, B, C, and D)
+                st.subheader("📦 Number of Items in Each Final Category (A, B, C, and D)")
                 col_a, col_b, col_c, col_d = st.columns(4)
                 col_a.metric(
-                    "Class A (Vital Fast-Movers)",
-                    f"{breakdown['A']['count']} items",
-                    f"{breakdown['A']['percent_items']}% catalog",
+                    "Class A Items (4.00–3.25)",
+                    f"{breakdown['A']['count']:,} items",
+                    f"{breakdown['A']['percent_items']}% of catalog",
                 )
                 col_b.metric(
-                    "Class B (High Value / Moderate)",
-                    f"{breakdown['B']['count']} items",
-                    f"{breakdown['B']['percent_items']}% catalog",
+                    "Class B Items (3.24–2.50)",
+                    f"{breakdown['B']['count']:,} items",
+                    f"{breakdown['B']['percent_items']}% of catalog",
                 )
                 col_c.metric(
-                    "Class C (Routine Commodities)",
-                    f"{breakdown['C']['count']} items",
-                    f"{breakdown['C']['percent_items']}% catalog",
+                    "Class C Items (2.49–1.75)",
+                    f"{breakdown['C']['count']:,} items",
+                    f"{breakdown['C']['percent_items']}% of catalog",
                 )
                 col_d.metric(
-                    "Class D (Slow-Moving Tail)",
-                    f"{breakdown['D']['count']} items",
-                    f"{breakdown['D']['percent_items']}% catalog",
+                    "Class D Items (< 1.75)",
+                    f"{breakdown['D']['count']:,} items",
+                    f"{breakdown['D']['percent_items']}% of catalog",
                 )
 
                 # Total Sales for A, B, C, and D Classes
@@ -346,54 +345,23 @@ def run_streamlit():
                 tot_col1.metric("Total Catalog SKUs", f"{results_summary['total_items']:,}")
                 tot_col2.metric("Total Catalog Sales", f"${results_summary['total_sales']:,.2f}")
                 tot_col3.metric("Total Warehouse Hits", f"{results_summary['total_hits']:,}")
-                tot_col4.metric("Applied Strategy", chosen_method.title())
-
-                # Top 5 Items by Sales for A, B, C, and D Classes
-                st.subheader("🏆 Top 5 Items by Sales for A, B, C, and D Classes")
-                sales_col_used = class_res["inputs_extracted"]["sales_column"]
-                hits_col_used = class_res["inputs_extracted"]["hits_column"]
-                top_5_data = class_res.get("top_5_by_class", {})
-
-                tab_a, tab_b, tab_c, tab_d = st.tabs([
-                    f"Class A Top 5 (${breakdown['A']['total_sales']:,.2f})",
-                    f"Class B Top 5 (${breakdown['B']['total_sales']:,.2f})",
-                    f"Class C Top 5 (${breakdown['C']['total_sales']:,.2f})",
-                    f"Class D Top 5 (${breakdown['D']['total_sales']:,.2f})",
-                ])
-                for tab, c_name in zip([tab_a, tab_b, tab_c, tab_d], ["A", "B", "C", "D"]):
-                    with tab:
-                        c_items = top_5_data.get(c_name, [])
-                        if c_items:
-                            st.markdown(
-                                f"**Top 5 Revenue Items in Class {c_name}** "
-                                f"— Total Class Sales: **${breakdown[c_name]['total_sales']:,.2f}** "
-                                f"({breakdown[c_name]['percent_sales']}% of catalog revenue)"
-                            )
-                            t5_df = pd.DataFrame(c_items)
-                            t5_config = {}
-                            if sales_col_used in t5_df.columns:
-                                t5_config[sales_col_used] = st.column_config.NumberColumn(sales_col_used, format="$%.2f")
-                            if hits_col_used in t5_df.columns:
-                                t5_config[hits_col_used] = st.column_config.NumberColumn(hits_col_used, format="%d")
-                            if "Composite Score" in t5_df.columns:
-                                t5_config["Composite Score"] = st.column_config.NumberColumn("Composite Score", format="%.2f")
-                            st.dataframe(t5_df, use_container_width=True, column_config=t5_config, hide_index=True)
-                        else:
-                            st.info(f"No items classified in Class {c_name}.")
+                tot_col4.metric("Weights (Sales / Hits)", "65% / 35%")
 
                 # Distribution Breakdown Table
-                st.subheader("Multicriteria Breakdown & Control Strategy")
+                st.subheader("Multicriteria Classification Summary Table")
                 breakdown_table_data = []
                 for c_name in ["A", "B", "C", "D"]:
                     b = breakdown[c_name]
                     breakdown_table_data.append({
-                        "Class": f"Class {c_name}",
-                        "SKU Count": b["count"],
-                        "SKU %": f"{b['percent_items']}%",
+                        "Final Inventory Class": f"Class {c_name}",
+                        "Score Range": b["score_range"],
+                        "Number of Items": b["count"],
+                        "Items %": f"{b['percent_items']}%",
                         "Total Sales ($)": b["total_sales"],
                         "Sales %": f"{b['percent_sales']}%",
                         "Total Hits": b["total_hits"],
                         "Hits %": f"{b['percent_hits']}%",
+                        "Avg Weighted Score": b["avg_weighted_score"],
                         "Recommended Management Strategy": b["strategy"],
                     })
                 st.dataframe(
@@ -402,21 +370,48 @@ def run_streamlit():
                     column_config={
                         "Total Sales ($)": st.column_config.NumberColumn("Total Sales ($)", format="$%.2f"),
                         "Total Hits": st.column_config.NumberColumn("Total Hits", format="%d"),
+                        "Avg Weighted Score": st.column_config.NumberColumn("Avg Weighted Score", format="%.2f"),
                     },
                     hide_index=True,
                 )
 
-                # Enriched Data Table with Classification Results
-                st.subheader("Classified Inventory Catalog")
-                # Detect exact column names used
+                # Top 5 Items by Sales for A, B, C, and D Classes
+                st.subheader("🏆 Top 5 Items by Sales for A, B, C, and D Classes")
                 sales_col_used = class_res["inputs_extracted"]["sales_column"]
                 hits_col_used = class_res["inputs_extracted"]["hits_column"]
+                top_5_data = class_res.get("top_5_by_class", {})
 
+                for c_name in ["A", "B", "C", "D"]:
+                    c_items = top_5_data.get(c_name, [])
+                    st.markdown(
+                        f"**Class {c_name} — Top 5 Items by Sales** "
+                        f"(`{breakdown[c_name]['count']}` items total | "
+                        f"Class Total Sales: **${breakdown[c_name]['total_sales']:,.2f}**)"
+                    )
+                    if c_items:
+                        t5_df = pd.DataFrame(c_items)
+                        t5_config = {}
+                        if sales_col_used in t5_df.columns:
+                            t5_config[sales_col_used] = st.column_config.NumberColumn(sales_col_used, format="$%.2f")
+                        if hits_col_used in t5_df.columns:
+                            t5_config[hits_col_used] = st.column_config.NumberColumn(hits_col_used, format="%d")
+                        if "Combined Weighted Score" in t5_df.columns:
+                            t5_config["Combined Weighted Score"] = st.column_config.NumberColumn(
+                                "Combined Weighted Score", format="%.2f"
+                            )
+                        st.dataframe(t5_df, use_container_width=True, column_config=t5_config, hide_index=True)
+                    else:
+                        st.info(f"No items classified in Class {c_name}.")
+
+                # Enriched Data Table with Classification Results
+                st.subheader("Classified Inventory Dataframe")
                 col_config = {
                     sales_col_used: st.column_config.NumberColumn(sales_col_used, format="$%.2f"),
                     hits_col_used: st.column_config.NumberColumn(hits_col_used, format="%d"),
-                    "Composite Score": st.column_config.NumberColumn("Composite Score", format="%.4f"),
-                    "Classification": st.column_config.TextColumn("Classification (A/B/C/D)"),
+                    "Sales Score": st.column_config.NumberColumn("Sales Score", format="%d"),
+                    "Hits Score": st.column_config.NumberColumn("Hits Score", format="%d"),
+                    "Combined Weighted Score": st.column_config.NumberColumn("Combined Weighted Score", format="%.2f"),
+                    "Final Inventory Class": st.column_config.TextColumn("Final Inventory Class"),
                 }
                 st.dataframe(
                     classified_df,
